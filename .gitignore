@@ -1,0 +1,15 @@
+# 编译产物
+*.exe
+*.pdb
+*.obj
+
+# 运行时日志
+startup.log
+
+# 编辑器
+.vs/
+.idea/
+*.user
+
+# 临时
+_scratch/
