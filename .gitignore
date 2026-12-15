@@ -13,3 +13,6 @@ startup.log
 
 # 临时
 _scratch/
+
+# 运行时配置
+settings.ini

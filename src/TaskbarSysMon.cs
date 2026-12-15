@@ -1,14 +1,18 @@
-// TaskbarSysMon - 任务栏极窄 CPU / 内存 监视器
+// TaskbarSysMon - 任务栏极窄系统状态浮层
+// 读数可自选：CPU / 内存 / 磁盘 / 网速(上传·下载) / 电池。
 // 透明图层窗口，贴在通知区域左侧空白处，随任务栏自动定位/隐藏。
 // 编译: csc /target:winexe ...
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -133,6 +137,17 @@ namespace TaskbarSysMon
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        public struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         public struct APPBARDATA
         {
             public int cbSize;
@@ -201,6 +216,13 @@ namespace TaskbarSysMon
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX buffer);
 
+        [DllImport("kernel32.dll")]
+        public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool GetDiskFreeSpaceEx(string directoryName, out ulong freeBytesAvailable,
+            out ulong totalNumberOfBytes, out ulong totalNumberOfFreeBytes);
+
         [DllImport("shell32.dll")]
         public static extern IntPtr SHAppBarMessage(uint message, ref APPBARDATA data);
 
@@ -233,35 +255,69 @@ namespace TaskbarSysMon
         }
     }
 
+    internal enum MetricKind
+    {
+        Cpu = 0,
+        Memory = 1,
+        Disk = 2,
+        Network = 3,
+        Battery = 4
+    }
+
     internal sealed class MonitorForm : Form
     {
-        // 逻辑尺寸（96 DPI 下的像素），实际按系统缩放放大
-        private const int LogicalWidth = 56;
-        private const int LogicalHeight = 36;
+        // 逻辑尺寸（96 DPI 下的像素），实际按系统缩放放大。
+        // 单列宽 56；两列时中间留 4 的间隔。行高：常规 18，三行紧凑 13。
+        private const float ColumnWidth = 56f;
+        private const float ColumnGap = 4f;
+        private const float NormalRowHeight = 18f;
+        private const float CompactRowHeight = 13f;
 
         private const string StartupKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValue = "TaskbarSysMon";
+        private const string SettingsFileName = "settings.ini";
+
+        private static readonly MetricKind[] AllMetrics =
+        {
+            MetricKind.Cpu, MetricKind.Memory, MetricKind.Disk, MetricKind.Network, MetricKind.Battery
+        };
+
+        // settings.ini 里 items= 的取值，下标与 MetricKind 一一对应
+        private static readonly string[] MetricTokens = { "cpu", "mem", "disk", "net", "battery" };
 
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-        private Font labelFont;
-        private Font valueFont;
+        private readonly List<MetricKind> enabled = new List<MetricKind>();
+        private readonly Dictionary<MetricKind, ToolStripMenuItem> metricMenuItems = new Dictionary<MetricKind, ToolStripMenuItem>();
+
+        // 常规 / 紧凑两套字体
+        private Font labelFontN, valueFontN, netFontN, boltFontN;
+        private Font labelFontC, valueFontC, netFontC, boltFontC;
         private int dpi = 96;
 
         private int cpuPercent = -1;
         private int memPercent = -1;
+        private int diskPercent = -1;
+        private string diskRoot = "C:";
+        private int batteryPercent = -1;
+        private bool batteryCharging;
+        private double netDown;
+        private double netUp;
+        private long lastNetRx, lastNetTx, lastNetTime;
+        private bool hasNetSample, hasNetSpeed;
         private ulong lastIdle, lastKernel, lastUser;
         private bool hasSample;
 
         private Rectangle lastRect = Rectangle.Empty;
         private bool shown;
-        private int lastCpu = int.MinValue;
-        private int lastMem = int.MinValue;
+        private long lastRenderKey = long.MinValue;
         private bool lightTaskbar;
         private bool loggedGeometry;
         private DateTime lightChecked = DateTime.MinValue;
 
         private ContextMenuStrip menu;
         private ToolStripMenuItem autoStartItem;
+        private bool keepMenuOpen;
+        private Point menuAnchor;
 
         public MonitorForm()
         {
@@ -270,12 +326,13 @@ namespace TaskbarSysMon
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            Bounds = new Rectangle(-20000, -20000, LogicalWidth, LogicalHeight);
+            Bounds = new Rectangle(-20000, -20000, (int)ColumnWidth, (int)(NormalRowHeight * 2));
             Text = "TaskbarSysMon";
             SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint, true);
 
             timer.Interval = 1000;
             timer.Tick += OnTick;
+            LoadSettings();
         }
 
         protected override CreateParams CreateParams
@@ -334,11 +391,33 @@ namespace TaskbarSysMon
 
         private void CreateFonts()
         {
-            if (labelFont != null) labelFont.Dispose();
-            if (valueFont != null) valueFont.Dispose();
+            DisposeFonts();
             float s = dpi / 96f;
-            labelFont = CreateFont("Microsoft YaHei UI", 8.1f * s, FontStyle.Regular);
-            valueFont = CreateFont("Segoe UI Semibold", 10.6f * s, FontStyle.Regular);
+            // 常规：单行 / 两行（和旧版保持一致）
+            labelFontN = CreateFont("Microsoft YaHei UI", 8.1f * s, FontStyle.Regular);
+            valueFontN = CreateFont("Segoe UI Semibold", 10.6f * s, FontStyle.Regular);
+            netFontN = CreateFont("Segoe UI Semibold", 9.2f * s, FontStyle.Regular);
+            boltFontN = CreateFont("Segoe UI Symbol", 9.5f * s, FontStyle.Regular);
+            // 紧凑：三行时字号略收小
+            labelFontC = CreateFont("Microsoft YaHei UI", 7.3f * s, FontStyle.Regular);
+            valueFontC = CreateFont("Segoe UI Semibold", 9.2f * s, FontStyle.Regular);
+            netFontC = CreateFont("Segoe UI Semibold", 8.2f * s, FontStyle.Regular);
+            boltFontC = CreateFont("Segoe UI Symbol", 8.4f * s, FontStyle.Regular);
+        }
+
+        private void DisposeFonts()
+        {
+            Font[] all =
+            {
+                labelFontN, valueFontN, netFontN, boltFontN,
+                labelFontC, valueFontC, netFontC, boltFontC
+            };
+            foreach (Font f in all)
+            {
+                if (f != null) f.Dispose();
+            }
+            labelFontN = valueFontN = netFontN = boltFontN = null;
+            labelFontC = valueFontC = netFontC = boltFontC = null;
         }
 
         private static Font CreateFont(string family, float pixelSize, FontStyle style)
@@ -390,6 +469,107 @@ namespace TaskbarSysMon
             {
                 memPercent = (int)mem.dwMemoryLoad;
             }
+
+            // 其余读数只在被勾选时才去采样，没勾的项目不花 CPU
+            if (enabled.Contains(MetricKind.Disk)) RefreshDisk();
+            if (enabled.Contains(MetricKind.Battery)) RefreshBattery();
+            if (enabled.Contains(MetricKind.Network)) RefreshNetwork();
+        }
+
+        private void RefreshDisk()
+        {
+            try
+            {
+                string root = System.IO.Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+                if (string.IsNullOrEmpty(root)) root = "C:\\";
+                ulong freeAvail, total, totalFree;
+                if (Native.GetDiskFreeSpaceEx(root, out freeAvail, out total, out totalFree) && total > 0)
+                {
+                    double used = 1.0 - (double)freeAvail / (double)total;
+                    if (used < 0) used = 0;
+                    if (used > 1) used = 1;
+                    diskPercent = (int)Math.Round(used * 100);
+                    diskRoot = root.TrimEnd('\\');
+                }
+            }
+            catch { }
+        }
+
+        private void RefreshBattery()
+        {
+            try
+            {
+                Native.SYSTEM_POWER_STATUS ps;
+                if (Native.GetSystemPowerStatus(out ps))
+                {
+                    bool noBattery = (ps.BatteryFlag & 128) != 0 || ps.BatteryFlag == 255;
+                    if (noBattery || ps.BatteryLifePercent == 255)
+                    {
+                        batteryPercent = -1;
+                        batteryCharging = false;
+                    }
+                    else
+                    {
+                        batteryPercent = Math.Min(100, (int)ps.BatteryLifePercent);
+                        batteryCharging = (ps.BatteryFlag & 8) != 0;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void RefreshNetwork()
+        {
+            try
+            {
+                long rx = 0, tx = 0;
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    try
+                    {
+                        IPv4InterfaceStatistics s4 = ni.GetIPv4Statistics();
+                        rx += s4.BytesReceived;
+                        tx += s4.BytesSent;
+                    }
+                    catch { }
+                }
+
+                long now = Stopwatch.GetTimestamp();
+                if (hasNetSample && lastNetTime != 0 && now > lastNetTime)
+                {
+                    double dt = (now - lastNetTime) / (double)Stopwatch.Frequency;
+                    if (dt > 0.05)
+                    {
+                        double dRx = rx - lastNetRx;
+                        double dTx = tx - lastNetTx;
+                        if (dRx < 0) dRx = 0;
+                        if (dTx < 0) dTx = 0;
+                        double rxSpeed = dRx / dt;
+                        double txSpeed = dTx / dt;
+                        // 轻度平滑：跟得上突发，数字又不会一秒一个样地乱跳
+                        if (!hasNetSpeed)
+                        {
+                            netDown = rxSpeed;
+                            netUp = txSpeed;
+                            hasNetSpeed = true;
+                        }
+                        else
+                        {
+                            netDown = netDown * 0.4 + rxSpeed * 0.6;
+                            netUp = netUp * 0.4 + txSpeed * 0.6;
+                        }
+                    }
+                }
+
+                lastNetRx = rx;
+                lastNetTx = tx;
+                lastNetTime = now;
+                hasNetSample = true;
+            }
+            catch { }
         }
 
         private void RefreshLightTheme(bool force)
@@ -457,15 +637,16 @@ namespace TaskbarSysMon
             }
 
             float s = DpiScale;
-            int width = (int)Math.Round(LogicalWidth * s);
-            int height = (int)Math.Round(LogicalHeight * s);
+            LayoutInfo lay = ComputeLayout();
+            int width = (int)Math.Round(lay.Width * s);
+            int height = (int)Math.Round(lay.Height * s);
             int right = tray.Left - (int)Math.Round(6 * s);
             int x = right - width;
             int y = bar.Top + (bar.Bottom - bar.Top - height) / 2;
 
             var target = new Rectangle(x, y, width, height);
-            bool valuesChanged = cpuPercent != lastCpu || memPercent != lastMem;
-            bool needsRepaint = !shown || target != lastRect || lastRect == Rectangle.Empty || valuesChanged;
+            long key = MakeRenderKey();
+            bool needsRepaint = !shown || target != lastRect || lastRect == Rectangle.Empty || key != lastRenderKey;
 
             if (!shown)
             {
@@ -475,15 +656,68 @@ namespace TaskbarSysMon
                 needsRepaint = true;
             }
 
-            // 每秒重新置顶：explorer 有时会把自己的任务栏重新提到最上层
-            Native.SetWindowPos(Handle, new IntPtr(-1), x, y, width, height, 0x0010); // HWND_TOPMOST | SWP_NOACTIVATE
+            // 每秒重新置顶：explorer 有时会把自己的任务栏重新提到最上层。
+            // 右键菜单展开时别去抢 z-order，否则会把菜单盖住。
+            if (menu == null || !menu.Visible)
+            {
+                Native.SetWindowPos(Handle, new IntPtr(-1), x, y, width, height, 0x0010); // HWND_TOPMOST | SWP_NOACTIVATE
+            }
 
             lastRect = target;
             if (needsRepaint)
             {
-                lastCpu = cpuPercent;
-                lastMem = memPercent;
                 Render(target);
+            }
+        }
+
+        private struct LayoutInfo
+        {
+            public int Cols;
+            public int Rows;
+            public float RowHeight;   // 逻辑像素
+            public float Width;       // 逻辑像素
+            public float Height;      // 逻辑像素
+            public bool Compact { get { return RowHeight < 15f; } }
+        }
+
+        /// <summary>
+        /// 1–3 项：单列纵向排（3 项时用紧凑行高，保证不超出任务栏）；
+        /// 4–5 项：两列，每列最多 3 行。
+        /// </summary>
+        private LayoutInfo ComputeLayout()
+        {
+            int n = enabled.Count;
+            if (n < 1) n = 1;
+            int cols = n <= 3 ? 1 : 2;
+            int rows = (n + cols - 1) / cols;
+            float rowH = rows >= 3 ? CompactRowHeight : NormalRowHeight;
+            var lay = new LayoutInfo();
+            lay.Cols = cols;
+            lay.Rows = rows;
+            lay.RowHeight = rowH;
+            lay.Width = cols * ColumnWidth + (cols - 1) * ColumnGap;
+            lay.Height = rows * rowH;
+            return lay;
+        }
+
+        private long MakeRenderKey()
+        {
+            unchecked
+            {
+                long k = 1469598103934665603L;
+                for (int i = 0; i < enabled.Count; i++)
+                {
+                    k = (k ^ (long)enabled[i]) * 1099511628211L;
+                }
+                k = (k ^ cpuPercent) * 1099511628211L;
+                k = (k ^ memPercent) * 1099511628211L;
+                k = (k ^ diskPercent) * 1099511628211L;
+                k = (k ^ batteryPercent) * 1099511628211L;
+                k = (k ^ (batteryCharging ? 1 : 0)) * 1099511628211L;
+                k = (k ^ (long)Math.Round(netDown)) * 1099511628211L;
+                k = (k ^ (long)Math.Round(netUp)) * 1099511628211L;
+                k = (k ^ (lightTaskbar ? 1 : 0)) * 1099511628211L;
+                return k;
             }
         }
 
@@ -517,6 +751,16 @@ namespace TaskbarSysMon
             return light ? Color.FromArgb(21, 128, 61) : Color.FromArgb(74, 222, 128);
         }
 
+        // 电池方向和 CPU/内存相反：电量越高越好。充电中一律绿（闪电图标表示正在充）。
+        private Color BatteryColor(int percent, bool charging)
+        {
+            bool light = lightTaskbar;
+            if (charging) return light ? Color.FromArgb(21, 128, 61) : Color.FromArgb(74, 222, 128);
+            if (percent < 20) return light ? Color.FromArgb(220, 38, 38) : Color.FromArgb(248, 113, 113);
+            if (percent < 50) return light ? Color.FromArgb(217, 119, 6) : Color.FromArgb(251, 191, 36);
+            return light ? Color.FromArgb(21, 128, 61) : Color.FromArgb(74, 222, 128);
+        }
+
         private void Render(Rectangle target)
         {
             float s = DpiScale;
@@ -538,16 +782,46 @@ namespace TaskbarSysMon
                     g.FillRectangle(hitBrush, 0, 0, w, h);
                 }
 
+                LayoutInfo lay = ComputeLayout();
                 float pad = 2.5f * s;
-                float rowHeight = h / 2f;
-                DrawRow(g, 0f, rowHeight, pad, "CPU", cpuPercent, s);
-                DrawRow(g, rowHeight, rowHeight, pad, "内存", memPercent, s);
+                float colW = ColumnWidth * s;
+                float gap = ColumnGap * s;
+                float rowH = lay.RowHeight * s;
+
+                for (int i = 0; i < enabled.Count; i++)
+                {
+                    int col = i / lay.Rows;
+                    int row = i % lay.Rows;
+                    float colX = col * (colW + gap);
+                    float top = row * rowH;
+
+                    switch (enabled[i])
+                    {
+                        case MetricKind.Cpu:
+                            DrawMeterRow(g, colX, colW, top, rowH, pad, s, lay.Compact, "CPU", cpuPercent, false, false);
+                            break;
+                        case MetricKind.Memory:
+                            DrawMeterRow(g, colX, colW, top, rowH, pad, s, lay.Compact, "内存", memPercent, false, false);
+                            break;
+                        case MetricKind.Disk:
+                            DrawMeterRow(g, colX, colW, top, rowH, pad, s, lay.Compact, "磁盘", diskPercent, false, false);
+                            break;
+                        case MetricKind.Battery:
+                            DrawMeterRow(g, colX, colW, top, rowH, pad, s, lay.Compact, "电池", batteryPercent, batteryCharging, true);
+                            break;
+                        case MetricKind.Network:
+                            DrawNetworkRow(g, colX, colW, top, rowH, pad, s, lay.Compact);
+                            break;
+                    }
+                }
 
                 PushLayered(bmp, target);
             }
+            lastRenderKey = MakeRenderKey();
         }
 
-        private void DrawRow(Graphics g, float top, float rowHeight, float pad, string label, int percent, float s)
+        private void DrawMeterRow(Graphics g, float colX, float colW, float top, float rowH, float pad, float s,
+            bool compact, string label, int percent, bool charging, bool isBattery)
         {
             int value = percent < 0 ? 0 : percent;
             bool hasValue = percent >= 0;
@@ -556,29 +830,48 @@ namespace TaskbarSysMon
             format.FormatFlags |= StringFormatFlags.NoWrap;
             format.Alignment = StringAlignment.Near;
 
-            float barHeight = Math.Max(1.5f, 1.8f * s);
-            float textArea = rowHeight - barHeight - 2.5f * s;
+            Font labelFont = compact ? labelFontC : labelFontN;
+            Font valueFont = compact ? valueFontC : valueFontN;
+            Font boltFont = compact ? boltFontC : boltFontN;
+
+            float barHeight = (compact ? 1.5f : 1.8f) * s;
+            float textGap = (compact ? 1.2f : 2.5f) * s;
+            float textArea = rowH - barHeight - textGap;
             string valueText = hasValue ? value.ToString() + "%" : "--";
 
-            Color valueColor = hasValue ? LevelColor(value) : Color.FromArgb(150, 150, 150);
+            Color valueColor;
+            if (!hasValue) valueColor = Color.FromArgb(150, 150, 150);
+            else if (isBattery) valueColor = BatteryColor(value, charging);
+            else valueColor = LevelColor(value);
             Color labelColor = lightTaskbar ? Color.FromArgb(90, 96, 105) : Color.FromArgb(196, 202, 212);
 
-            SizeF labelSize = hasValue ? g.MeasureString(label, labelFont, PointF.Empty, format) : SizeF.Empty;
+            SizeF labelSize = g.MeasureString(label, labelFont, PointF.Empty, format);
             SizeF valueSize = g.MeasureString(valueText, valueFont, PointF.Empty, format);
+            SizeF boltSize = charging ? g.MeasureString("\u26A1", boltFont, PointF.Empty, format) : SizeF.Empty;
 
             float labelY = top + (textArea - labelSize.Height) / 2f;
             float valueY = top + (textArea - valueSize.Height) / 2f;
+            float boltGap = charging ? 1.5f * s : 0f;
+            float boltX = colX + colW - pad - valueSize.Width - boltGap - boltSize.Width;
 
             using (var labelBrush = new SolidBrush(labelColor))
             using (var valueBrush = new SolidBrush(valueColor))
             {
-                g.DrawString(label, labelFont, labelBrush, pad, labelY, format);
-                g.DrawString(valueText, valueFont, valueBrush, g.VisibleClipBounds.Width - pad - valueSize.Width, valueY, format);
+                g.DrawString(label, labelFont, labelBrush, colX + pad, labelY, format);
+                g.DrawString(valueText, valueFont, valueBrush, colX + colW - pad - valueSize.Width, valueY, format);
+                if (charging)
+                {
+                    Color boltColor = lightTaskbar ? Color.FromArgb(180, 120, 0) : Color.FromArgb(250, 204, 21);
+                    using (var boltBrush = new SolidBrush(boltColor))
+                    {
+                        g.DrawString("\u26A1", boltFont, boltBrush, boltX, top + (textArea - boltSize.Height) / 2f, format);
+                    }
+                }
             }
 
             // 底部细进度条
-            float barY = top + rowHeight - barHeight - 0.5f * s;
-            var track = new RectangleF(pad, barY, g.VisibleClipBounds.Width - pad * 2, barHeight);
+            float barY = top + rowH - barHeight - 0.5f * s;
+            var track = new RectangleF(colX + pad, barY, colW - pad * 2, barHeight);
             using (var trackBrush = new SolidBrush(lightTaskbar ? Color.FromArgb(38, 0, 0, 0) : Color.FromArgb(48, 255, 255, 255)))
             {
                 FillRound(g, trackBrush, track, barHeight / 2f);
@@ -591,6 +884,70 @@ namespace TaskbarSysMon
                 {
                     FillRound(g, fillBrush, fill, barHeight / 2f);
                 }
+            }
+        }
+
+        private static string FormatSpeed(double bytesPerSecond)
+        {
+            if (double.IsNaN(bytesPerSecond) || bytesPerSecond < 0) bytesPerSecond = 0;
+            double k = bytesPerSecond / 1024.0;
+            if (k < 1) return "0K";
+            if (k < 1024) return Math.Round(k).ToString("0") + "K";
+            double m = k / 1024.0;
+            if (m < 10) return m.ToString("0.0") + "M";
+            if (m < 1024) return Math.Round(m).ToString("0") + "M";
+            double g2 = m / 1024.0;
+            if (g2 < 10) return g2.ToString("0.0") + "G";
+            return Math.Round(g2).ToString("0") + "G";
+        }
+
+        private void DrawNetworkRow(Graphics g, float colX, float colW, float top, float rowH, float pad, float s, bool compact)
+        {
+            var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+            format.FormatFlags |= StringFormatFlags.NoWrap;
+            format.Alignment = StringAlignment.Near;
+
+            string downText = "\u2193" + FormatSpeed(netDown);
+            string upText = "\u2191" + FormatSpeed(netUp);
+
+            Font font = compact ? netFontC : netFontN;
+            float available = colW - pad * 2;
+            SizeF dSize = g.MeasureString(downText, font, PointF.Empty, format);
+            SizeF uSize = g.MeasureString(upText, font, PointF.Empty, format);
+            float need = dSize.Width + uSize.Width + 2f * s;
+            if (need > available && need > 0)
+            {
+                // 网速数字太长时等比缩字号，保证两个方向都放得下
+                float newSize = Math.Max(6f * s, font.Size * available / need * 0.96f);
+                using (var small = new Font(font.FontFamily, newSize, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    dSize = g.MeasureString(downText, small, PointF.Empty, format);
+                    uSize = g.MeasureString(upText, small, PointF.Empty, format);
+                    DrawNetPair(g, colX, colW, top, rowH, pad, s, compact, downText, upText, small, dSize, uSize, format);
+                }
+                return;
+            }
+            DrawNetPair(g, colX, colW, top, rowH, pad, s, compact, downText, upText, font, dSize, uSize, format);
+        }
+
+        private void DrawNetPair(Graphics g, float colX, float colW, float top, float rowH, float pad, float s, bool compact,
+            string downText, string upText, Font font, SizeF dSize, SizeF uSize, StringFormat format)
+        {
+            float barHeight = (compact ? 1.5f : 1.8f) * s;
+            float textGap = (compact ? 1.2f : 2.5f) * s;
+            float textArea = rowH - barHeight - textGap;
+
+            float downY = top + (textArea - dSize.Height) / 2f;
+            float upY = top + (textArea - uSize.Height) / 2f;
+
+            Color downColor = lightTaskbar ? Color.FromArgb(21, 128, 61) : Color.FromArgb(74, 222, 128);
+            Color upColor = lightTaskbar ? Color.FromArgb(29, 78, 216) : Color.FromArgb(96, 165, 250);
+
+            using (var downBrush = new SolidBrush(downColor))
+            using (var upBrush = new SolidBrush(upColor))
+            {
+                g.DrawString(downText, font, downBrush, colX + pad, downY, format);
+                g.DrawString(upText, font, upBrush, colX + colW - pad - uSize.Width, upY, format);
             }
         }
 
@@ -669,15 +1026,22 @@ namespace TaskbarSysMon
             {
                 menu = new ContextMenuStrip();
                 menu.Font = new Font("Microsoft YaHei UI", 9f);
-                menu.ShowImageMargin = false;
+                menu.ShowImageMargin = true;
+
+                var header = new ToolStripMenuItem("显示项目");
+                header.Enabled = false;
+                menu.Items.Add(header);
+
+                foreach (MetricKind kind in AllMetrics)
+                {
+                    var item = new ToolStripMenuItem(MenuLabelFor(kind));
+                    metricMenuItems[kind] = item;
+                    menu.Items.Add(item);
+                }
+
+                menu.Items.Add(new ToolStripSeparator());
 
                 autoStartItem = new ToolStripMenuItem("开机自启动");
-                autoStartItem.Click += delegate
-                {
-                    bool enable = !IsAutoStartEnabled();
-                    SetAutoStart(enable);
-                    autoStartItem.Checked = enable;
-                };
 
                 var taskMgrItem = new ToolStripMenuItem("打开任务管理器");
                 taskMgrItem.Click += delegate { StartTaskManager(); };
@@ -690,13 +1054,198 @@ namespace TaskbarSysMon
                 menu.Items.Add(taskMgrItem);
                 menu.Items.Add(new ToolStripSeparator());
                 menu.Items.Add(exitItem);
+
+                // 勾选显示项时菜单保持展开，方便连续勾几项。
+                // 实测 .NET 4.8 的事件顺序：ItemClicked → Closing → Closed → Click → MouseUp。
+                // 所以「要不要保持展开」在 ItemClicked 里决定、在 Closing 里取消关闭，
+                // 动作也放在 ItemClicked 里做（若取消关闭，Click 不会再触发）。
+                menu.ItemClicked += delegate(object s, ToolStripItemClickedEventArgs ev)
+                {
+                    ToolStripItem clicked = ev.ClickedItem;
+                    if (clicked == null) return;
+                    foreach (KeyValuePair<MetricKind, ToolStripMenuItem> kv in metricMenuItems)
+                    {
+                        if (ReferenceEquals(kv.Value, clicked))
+                        {
+                            keepMenuOpen = true;
+                            ToggleMetric(kv.Key);
+                            return;
+                        }
+                    }
+                    if (ReferenceEquals(clicked, autoStartItem))
+                    {
+                        keepMenuOpen = true;
+                        ToggleAutoStart();
+                    }
+                };
+
+                menu.Closing += delegate(object sender, ToolStripDropDownClosingEventArgs e)
+                {
+                    if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked && keepMenuOpen)
+                    {
+                        e.Cancel = true;
+                        return;
+                    }
+                    keepMenuOpen = false;
+                };
+
+                // 兜底：万一某场景下 e.Cancel 没生效、菜单还是关了，就按原位置再弹出来
+                menu.Closed += delegate
+                {
+                    if (!keepMenuOpen) return;
+                    keepMenuOpen = false;
+                    try
+                    {
+                        BeginInvoke(new MethodInvoker(delegate
+                        {
+                            if (!IsDisposed && menu != null) ShowMenuAt(menuAnchor);
+                        }));
+                    }
+                    catch { }
+                };
             }
 
             autoStartItem.Checked = IsAutoStartEnabled();
+            foreach (KeyValuePair<MetricKind, ToolStripMenuItem> kv in metricMenuItems)
+            {
+                kv.Value.Checked = enabled.Contains(kv.Key);
+                kv.Value.Text = MenuLabelFor(kv.Key);
+            }
             if (menu.Visible) return;
 
-            try { menu.Show(Cursor.Position); }
+            menuAnchor = Cursor.Position;
+            try { menu.Show(menuAnchor); }
             catch { }
+        }
+
+        private void ToggleAutoStart()
+        {
+            bool enable = !IsAutoStartEnabled();
+            SetAutoStart(enable);
+            autoStartItem.Checked = enable;
+        }
+
+        private void ShowMenuAt(Point anchor)
+        {
+            if (menu == null || menu.Visible) return;
+            autoStartItem.Checked = IsAutoStartEnabled();
+            foreach (KeyValuePair<MetricKind, ToolStripMenuItem> kv in metricMenuItems)
+            {
+                kv.Value.Checked = enabled.Contains(kv.Key);
+                kv.Value.Text = MenuLabelFor(kv.Key);
+            }
+            try { menu.Show(anchor); }
+            catch { }
+        }
+
+        private string MenuLabelFor(MetricKind kind)
+        {
+            switch (kind)
+            {
+                case MetricKind.Cpu: return "CPU";
+                case MetricKind.Memory: return "内存";
+                case MetricKind.Disk: return "磁盘 (" + diskRoot + ")";
+                case MetricKind.Network: return "网速 (下载 / 上传)";
+                case MetricKind.Battery: return "电池";
+            }
+            return kind.ToString();
+        }
+
+        private void ToggleMetric(MetricKind kind)
+        {
+            bool wasOn = enabled.Contains(kind);
+            if (wasOn)
+            {
+                if (enabled.Count <= 1)
+                {
+                    // 至少保留一项，否则窗口就没内容了
+                    keepMenuOpen = true;
+                    return;
+                }
+                enabled.Remove(kind);
+            }
+            else
+            {
+                enabled.Add(kind);
+                SortEnabled();
+            }
+            keepMenuOpen = true;
+
+            ToolStripMenuItem item;
+            if (metricMenuItems.TryGetValue(kind, out item)) item.Checked = enabled.Contains(kind);
+
+            SaveSettings();
+            RefreshSample();
+            RefreshLightTheme(true);
+            UpdatePlacement();
+        }
+
+        private string SettingsPath
+        {
+            get
+            {
+                string dir = System.IO.Path.GetDirectoryName(Application.ExecutablePath);
+                return System.IO.Path.Combine(dir, SettingsFileName);
+            }
+        }
+
+        private void SortEnabled()
+        {
+            enabled.Sort(delegate(MetricKind a, MetricKind b) { return ((int)a).CompareTo((int)b); });
+        }
+
+        private void LoadSettings()
+        {
+            var loaded = new List<MetricKind>();
+            try
+            {
+                string path = SettingsPath;
+                if (System.IO.File.Exists(path))
+                {
+                    foreach (string raw in System.IO.File.ReadAllLines(path))
+                    {
+                        string line = raw.Trim();
+                        if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal)) continue;
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (k != "items") continue;
+                        foreach (string token in v.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            int idx = Array.IndexOf(MetricTokens, token.Trim().ToLowerInvariant());
+                            if (idx >= 0)
+                            {
+                                var kind = (MetricKind)idx;
+                                if (!loaded.Contains(kind)) loaded.Add(kind);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { Log.Write("load settings failed: " + ex.Message); }
+
+            if (loaded.Count == 0)
+            {
+                loaded.Add(MetricKind.Cpu);
+                loaded.Add(MetricKind.Memory);
+            }
+            enabled.Clear();
+            enabled.AddRange(loaded);
+            SortEnabled();
+        }
+
+        private void SaveSettings()
+        {
+            try
+            {
+                var tokens = new List<string>();
+                foreach (MetricKind kind in enabled) tokens.Add(MetricTokens[(int)kind]);
+                string text = "# TaskbarSysMon 显示项目：cpu, mem, disk, net, battery\r\n" +
+                              "items=" + string.Join(",", tokens.ToArray()) + "\r\n";
+                System.IO.File.WriteAllText(SettingsPath, text, new UTF8Encoding(true));
+            }
+            catch (Exception ex) { Log.Write("save settings failed: " + ex.Message); }
         }
 
         private static void StartTaskManager()
@@ -746,8 +1295,7 @@ namespace TaskbarSysMon
             {
                 timer.Stop();
                 timer.Dispose();
-                if (labelFont != null) labelFont.Dispose();
-                if (valueFont != null) valueFont.Dispose();
+                DisposeFonts();
                 if (menu != null) menu.Dispose();
             }
             base.Dispose(disposing);
