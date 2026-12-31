@@ -1,6 +1,6 @@
 // TaskbarSysMon - 任务栏极窄系统状态浮层
 // 读数可自选：CPU / 内存 / 磁盘 / 网速(上传·下载) / 电池。
-// 透明图层窗口，贴在通知区域左侧空白处，随任务栏自动定位/隐藏。
+// 默认贴靠通知区域左侧，拖出后变为可移动的置顶悬浮窗。
 // 编译: csc /target:winexe ...
 
 using System;
@@ -189,6 +189,15 @@ namespace TaskbarSysMon
         public static extern uint GetDpiForWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromPoint(POINT point, uint flags);
+
+        [DllImport("shcore.dll")]
+        public static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint x, out uint y);
+
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int key);
+
+        [DllImport("user32.dll")]
         public static extern IntPtr GetDC(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -267,11 +276,20 @@ namespace TaskbarSysMon
     internal sealed class MonitorForm : Form
     {
         // 逻辑尺寸（96 DPI 下的像素），实际按系统缩放放大。
-        // 单列宽 56；两列时中间留 4 的间隔。行高：常规 18，三行紧凑 13。
+        // 圆环款每列多留 10 个逻辑像素，避免 100% 挤到标签。
         private const float ColumnWidth = 56f;
+        private const float RingColumnWidth = 66f;
+        private enum Appearance { Ring, Minimal, Classic }
+        private Appearance appearance = Appearance.Ring;
+        private readonly List<ToolStripMenuItem> styleItems = new List<ToolStripMenuItem>();
+        private float CurrentColumnWidth
+        {
+            get { return appearance == Appearance.Ring ? RingColumnWidth : ColumnWidth; }
+        }
         private const float ColumnGap = 4f;
         private const float NormalRowHeight = 18f;
         private const float CompactRowHeight = 13f;
+        private const float FloatPadX = 7.5f, FloatPadY = 4.5f;
 
         private const string StartupKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValue = "TaskbarSysMon";
@@ -286,12 +304,19 @@ namespace TaskbarSysMon
         private static readonly string[] MetricTokens = { "cpu", "mem", "disk", "net", "battery" };
 
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer dragTimer = new System.Windows.Forms.Timer();
+        private bool floating, dragging;
+        private Point? floatingPosition;
+        private Point dragStart, dragPoint;
+        private float grabX, grabY;
+        private bool FloatingView { get { return floating || dragging; } }
         private readonly List<MetricKind> enabled = new List<MetricKind>();
         private readonly Dictionary<MetricKind, ToolStripMenuItem> metricMenuItems = new Dictionary<MetricKind, ToolStripMenuItem>();
 
         // 常规 / 紧凑两套字体
         private Font labelFontN, valueFontN, netFontN, boltFontN;
         private Font labelFontC, valueFontC, netFontC, boltFontC;
+        private Font unitFontN, unitFontC;
         private int dpi = 96;
 
         private int cpuPercent = -1;
@@ -315,7 +340,7 @@ namespace TaskbarSysMon
         private DateTime lightChecked = DateTime.MinValue;
 
         private ContextMenuStrip menu;
-        private ToolStripMenuItem autoStartItem;
+        private ToolStripMenuItem autoStartItem, positionItem;
         private bool keepMenuOpen;
         private Point menuAnchor;
 
@@ -332,6 +357,9 @@ namespace TaskbarSysMon
 
             timer.Interval = 1000;
             timer.Tick += OnTick;
+            dragTimer.Interval = 16;
+            dragTimer.Tick += OnDragTimer;
+            Cursor = Cursors.SizeAll;
             LoadSettings();
         }
 
@@ -366,7 +394,7 @@ namespace TaskbarSysMon
         {
             IntPtr handle = Handle; // 强制创建窗口句柄
             dpi = ReadDpi(handle);
-            Log.Write("start dpi=" + dpi + " show=[" + ShowInTaskbar + "]");
+            Log.Write("start dpi=" + dpi + " mode=" + (floating ? "floating" : "taskbar"));
             CreateFonts();
             RefreshLightTheme(true);
             // 先取一次基线，第二个采样点才出 CPU 值
@@ -393,14 +421,16 @@ namespace TaskbarSysMon
         {
             DisposeFonts();
             float s = dpi / 96f;
-            // 常规：单行 / 两行（和旧版保持一致）
-            labelFontN = CreateFont("Microsoft YaHei UI", 8.1f * s, FontStyle.Regular);
-            valueFontN = CreateFont("Segoe UI Semibold", 10.6f * s, FontStyle.Regular);
+            bool classic = appearance == Appearance.Classic;
+            labelFontN = CreateFont("Microsoft YaHei UI", (classic ? 8.1f : 8.8f) * s, FontStyle.Regular);
+            valueFontN = CreateFont("Segoe UI Semibold", (classic ? 10.6f : 11.5f) * s, FontStyle.Regular);
+            unitFontN = CreateFont("Segoe UI Semibold", 8.3f * s, FontStyle.Regular);
             netFontN = CreateFont("Segoe UI Semibold", 9.2f * s, FontStyle.Regular);
             boltFontN = CreateFont("Segoe UI Symbol", 9.5f * s, FontStyle.Regular);
             // 紧凑：三行时字号略收小
-            labelFontC = CreateFont("Microsoft YaHei UI", 7.3f * s, FontStyle.Regular);
-            valueFontC = CreateFont("Segoe UI Semibold", 9.2f * s, FontStyle.Regular);
+            labelFontC = CreateFont("Microsoft YaHei UI", (classic ? 7.3f : 8.1f) * s, FontStyle.Regular);
+            valueFontC = CreateFont("Segoe UI Semibold", (classic ? 9.2f : 10.1f) * s, FontStyle.Regular);
+            unitFontC = CreateFont("Segoe UI Semibold", 7.6f * s, FontStyle.Regular);
             netFontC = CreateFont("Segoe UI Semibold", 8.2f * s, FontStyle.Regular);
             boltFontC = CreateFont("Segoe UI Symbol", 8.4f * s, FontStyle.Regular);
         }
@@ -410,7 +440,7 @@ namespace TaskbarSysMon
             Font[] all =
             {
                 labelFontN, valueFontN, netFontN, boltFontN,
-                labelFontC, valueFontC, netFontC, boltFontC
+                labelFontC, valueFontC, netFontC, boltFontC, unitFontN, unitFontC
             };
             foreach (Font f in all)
             {
@@ -418,6 +448,7 @@ namespace TaskbarSysMon
             }
             labelFontN = valueFontN = netFontN = boltFontN = null;
             labelFontC = valueFontC = netFontC = boltFontC = null;
+            unitFontN = unitFontC = null;
         }
 
         private static Font CreateFont(string family, float pixelSize, FontStyle style)
@@ -592,8 +623,67 @@ namespace TaskbarSysMon
             lightTaskbar = false;
         }
 
+        // 提前按目标显示器缩放，避免跨屏拖动时窗口尺寸落后一帧。
+        private void UseMonitorDpi(Point point)
+        {
+            int next = dpi;
+            try
+            {
+                IntPtr monitor = Native.MonitorFromPoint(new Native.POINT(point.X, point.Y), 2);
+                uint x, y;
+                if (Native.GetDpiForMonitor(monitor, 0, out x, out y) == 0 && x >= 48 && x <= 480)
+                    next = (int)x;
+            }
+            catch (DllNotFoundException) { next = ReadDpi(Handle); }
+            catch (EntryPointNotFoundException) { next = ReadDpi(Handle); }
+            if (next == dpi) return;
+            dpi = next;
+            CreateFonts();
+        }
+
+        private static Point KeepOnScreen(Point wanted, Size size, Rectangle area)
+        {
+            return new Point(
+                Math.Max(area.Left, Math.Min(wanted.X, area.Right - size.Width)),
+                Math.Max(area.Top, Math.Min(wanted.Y, area.Bottom - size.Height)));
+        }
+
+        private Rectangle FloatingBounds()
+        {
+            Point reference = dragging ? dragPoint : floatingPosition.GetValueOrDefault(lastRect.Location);
+            Screen screen = Screen.FromPoint(reference);
+            UseMonitorDpi(reference);
+            LayoutInfo lay = ComputeLayout();
+            Size size = new Size((int)Math.Round(lay.Width * DpiScale), (int)Math.Round(lay.Height * DpiScale));
+            Point origin;
+            if (dragging)
+            {
+                // 抓取点保存为比例，从透明任务栏切换为带内边距的卡片时仍跟手。
+                origin = new Point(dragPoint.X - (int)Math.Round(grabX * size.Width),
+                                   dragPoint.Y - (int)Math.Round(grabY * size.Height));
+                return new Rectangle(KeepOnScreen(origin, size, screen.Bounds), size);
+            }
+            if (floatingPosition.HasValue) origin = floatingPosition.Value;
+            else
+            {
+                int gap = (int)Math.Round(12 * DpiScale);
+                origin = new Point(lastRect.IsEmpty ? screen.WorkingArea.Right - size.Width - gap : lastRect.Right - size.Width,
+                    !lastRect.IsEmpty && lastRect.Top < screen.WorkingArea.Top ?
+                        screen.WorkingArea.Top + gap : screen.WorkingArea.Bottom - size.Height - gap);
+            }
+            Point safe = KeepOnScreen(origin, size, screen.WorkingArea);
+            floatingPosition = safe;
+            return new Rectangle(safe, size);
+        }
+
         private void UpdatePlacement()
         {
+            // 悬浮状态不依赖任务栏可见性，也不受全屏应用遮住通知区域影响。
+            if (FloatingView)
+            {
+                DisplayAt(FloatingBounds());
+                return;
+            }
             IntPtr shell = Native.FindWindow("Shell_TrayWnd", null);
             if (shell == IntPtr.Zero)
             {
@@ -615,6 +705,7 @@ namespace TaskbarSysMon
                 return;
             }
 
+            UseMonitorDpi(new Point(bar.Left + (bar.Right - bar.Left) / 2, bar.Top + (bar.Bottom - bar.Top) / 2));
             Native.RECT tray;
             IntPtr trayWnd = Native.FindWindowEx(shell, IntPtr.Zero, "TrayNotifyWnd", null);
             if (trayWnd == IntPtr.Zero || !Native.GetWindowRect(trayWnd, out tray))
@@ -644,14 +735,19 @@ namespace TaskbarSysMon
             int x = right - width;
             int y = bar.Top + (bar.Bottom - bar.Top - height) / 2;
 
-            var target = new Rectangle(x, y, width, height);
+            DisplayAt(new Rectangle(x, y, width, height));
+        }
+
+        private void DisplayAt(Rectangle target)
+        {
             long key = MakeRenderKey();
-            bool needsRepaint = !shown || target != lastRect || lastRect == Rectangle.Empty || key != lastRenderKey;
+            // 仅移动时复用已经上传的图层，避免为每个鼠标事件重新分配位图。
+            bool needsRepaint = !shown || target.Size != lastRect.Size || key != lastRenderKey;
 
             if (!shown)
             {
                 Native.ShowWindow(Handle, Native.SW_SHOWNOACTIVATE);
-                Log.Write("show at " + x + "," + y + " " + width + "x" + height);
+                Log.Write("show at " + target.X + "," + target.Y + " " + target.Width + "x" + target.Height);
                 shown = true;
                 needsRepaint = true;
             }
@@ -660,7 +756,8 @@ namespace TaskbarSysMon
             // 右键菜单展开时别去抢 z-order，否则会把菜单盖住。
             if (menu == null || !menu.Visible)
             {
-                Native.SetWindowPos(Handle, new IntPtr(-1), x, y, width, height, 0x0010); // HWND_TOPMOST | SWP_NOACTIVATE
+                Native.SetWindowPos(Handle, new IntPtr(-1), target.X, target.Y,
+                    target.Width, target.Height, 0x0010); // HWND_TOPMOST | SWP_NOACTIVATE
             }
 
             lastRect = target;
@@ -695,8 +792,13 @@ namespace TaskbarSysMon
             lay.Cols = cols;
             lay.Rows = rows;
             lay.RowHeight = rowH;
-            lay.Width = cols * ColumnWidth + (cols - 1) * ColumnGap;
+            lay.Width = cols * CurrentColumnWidth + (cols - 1) * ColumnGap;
             lay.Height = rows * rowH;
+            if (FloatingView)
+            {
+                lay.Width += 2 * FloatPadX;
+                lay.Height += 2 * FloatPadY;
+            }
             return lay;
         }
 
@@ -705,6 +807,9 @@ namespace TaskbarSysMon
             unchecked
             {
                 long k = 1469598103934665603L;
+                k = (k ^ (long)appearance) * 1099511628211L;
+                k = (k ^ (FloatingView ? 1 : 0)) * 1099511628211L;
+                k = (k ^ dpi) * 1099511628211L;
                 for (int i = 0; i < enabled.Count; i++)
                 {
                     k = (k ^ (long)enabled[i]) * 1099511628211L;
@@ -728,14 +833,16 @@ namespace TaskbarSysMon
             shown = false;
         }
 
-        private static bool TaskbarExposed(IntPtr shell, Native.RECT tray)
+        private bool TaskbarExposed(IntPtr shell, Native.RECT tray)
         {
             // 取通知区域中心点：若最上层窗口不是任务栏（全屏应用、任务栏自动隐藏），就隐藏自己
             var probe = new Native.POINT(tray.Left + (tray.Right - tray.Left) / 2,
                                          tray.Top + (tray.Bottom - tray.Top) / 2);
             IntPtr hit = Native.WindowFromPoint(probe);
             if (hit == IntPtr.Zero) return false;
-            return Native.GetAncestor(hit, Native.GA_ROOT) == shell;
+            // 正在拖回的悬浮窗可能刚好遮住探测点，不应把它当作全屏程序。
+            IntPtr root = Native.GetAncestor(hit, Native.GA_ROOT);
+            return root == shell || root == Handle;
         }
 
         private float DpiScale
@@ -763,11 +870,18 @@ namespace TaskbarSysMon
 
         private void Render(Rectangle target)
         {
-            float s = DpiScale;
-            int w = target.Width;
-            int h = target.Height;
+            using (var bmp = new Bitmap(target.Width, target.Height, PixelFormat.Format32bppPArgb))
+            {
+                DrawContent(bmp);
+                PushLayered(bmp, target);
+            }
+            lastRenderKey = MakeRenderKey();
+        }
 
-            using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
+        private void DrawContent(Bitmap bmp)
+        {
+            float s = DpiScale;
+            int w = bmp.Width, h = bmp.Height;
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.Transparent);
@@ -775,16 +889,29 @@ namespace TaskbarSysMon
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                // 全窗口铺一层 alpha=1 的底色：肉眼不可见，但让整块区域都能接收鼠标
-                // （分层窗口 alpha=0 处默认穿透，右键菜单就点不到了）
-                using (var hitBrush = new SolidBrush(Color.FromArgb(1, 255, 255, 255)))
+                if (FloatingView)
                 {
-                    g.FillRectangle(hitBrush, 0, 0, w, h);
+                    float edge = Math.Max(1f, (float)Math.Round(.65f * s));
+                    float radius = Math.Min(9f * s, h / 2f);
+                    Color border = lightTaskbar ? Color.FromArgb(80, 66, 77, 94) : Color.FromArgb(82, 230, 236, 246);
+                    Color surface = lightTaskbar ? Color.FromArgb(241, 247, 249, 252) : Color.FromArgb(237, 28, 32, 40);
+                    using (var outline = new SolidBrush(border))
+                    using (var background = new SolidBrush(surface))
+                    {
+                        FillRound(g, outline, new RectangleF(0, 0, w, h), radius);
+                        FillRound(g, background, new RectangleF(edge, edge, w - 2 * edge, h - 2 * edge), radius - edge);
+                    }
+                }
+                else
+                {
+                    // alpha=1 让透明的行间隙也能接收拖动和右键。
+                    using (var hitBrush = new SolidBrush(Color.FromArgb(1, 255, 255, 255)))
+                        g.FillRectangle(hitBrush, 0, 0, w, h);
                 }
 
                 LayoutInfo lay = ComputeLayout();
                 float pad = 2.5f * s;
-                float colW = ColumnWidth * s;
+                float colW = CurrentColumnWidth * s;
                 float gap = ColumnGap * s;
                 float rowH = lay.RowHeight * s;
 
@@ -792,8 +919,11 @@ namespace TaskbarSysMon
                 {
                     int col = i / lay.Rows;
                     int row = i % lay.Rows;
-                    float colX = col * (colW + gap);
-                    float top = row * rowH;
+                    float colX = col * (colW + gap) + (FloatingView ? FloatPadX * s : 0);
+                    float top = row * rowH + (FloatingView ? FloatPadY * s : 0);
+                    // 双行版收拢行距，让上下留白相同。
+                    if (appearance != Appearance.Classic && lay.Rows == 2)
+                        top += (row == 0 ? 1f : -1f) * s;
 
                     switch (enabled[i])
                     {
@@ -815,20 +945,127 @@ namespace TaskbarSysMon
                     }
                 }
 
-                PushLayered(bmp, target);
             }
-            lastRenderKey = MakeRenderKey();
+        }
+
+        private Color Accent(int percent, bool battery, bool charging)
+        {
+            if (percent < 0) return lightTaskbar ? Color.FromArgb(102, 112, 126) : Color.FromArgb(181, 190, 201);
+            if (battery && charging) return lightTaskbar ? Color.FromArgb(4, 121, 92) : Color.FromArgb(117, 231, 193);
+            if (battery ? percent < 20 : percent >= 90)
+                return lightTaskbar ? Color.FromArgb(191, 54, 57) : Color.FromArgb(255, 138, 125);
+            if (battery ? percent < 50 : percent >= 70)
+                return lightTaskbar ? Color.FromArgb(165, 92, 7) : Color.FromArgb(255, 199, 114);
+            return lightTaskbar ? Color.FromArgb(0, 113, 150) : Color.FromArgb(116, 218, 251);
+        }
+
+        private void DrawIndicator(Graphics g, Color accent, int percent, bool charging,
+            float x, float cy, float size, float s)
+        {
+            float cx = x + size / 2f;
+            if (appearance == Appearance.Ring)
+            {
+                float stroke = Math.Max(1.5f, size * 0.15f);
+                float d = size - stroke;
+                var bounds = new RectangleF(cx - d / 2, cy - d / 2, d, d);
+                Color track = lightTaskbar ? Color.FromArgb(50, 13, 33, 51) : Color.FromArgb(70, 241, 247, 255);
+                using (var rail = new Pen(track, stroke))
+                    g.DrawEllipse(rail, bounds);
+                if (percent > 0)
+                {
+                    using (var pen = new Pen(accent, stroke))
+                    {
+                        if (percent >= 100) g.DrawEllipse(pen, bounds);
+                        else
+                        {
+                            pen.StartCap = pen.EndCap = LineCap.Round;
+                            g.DrawArc(pen, bounds, -90f, 3.6f * percent);
+                        }
+                    }
+                }
+            }
+            else if (!charging)
+            {
+                float line = (float)Math.Max(2, Math.Round(1.8f * s));
+                using (var brush = new SolidBrush(accent))
+                    FillRound(g, brush, new RectangleF((float)Math.Round(cx - line / 2), cy - size / 2, line, size), line / 2);
+            }
+            if (charging)
+            {
+                float r = appearance == Appearance.Ring ? size * 0.29f : size * 0.46f;
+                using (var brush = new SolidBrush(accent))
+                    g.FillPolygon(brush, new[] {
+                        new PointF(cx + r * .36f, cy - r), new PointF(cx - r * .64f, cy + r * .15f),
+                        new PointF(cx, cy + r * .15f), new PointF(cx - r * .36f, cy + r),
+                        new PointF(cx + r * .64f, cy - r * .15f), new PointF(cx, cy - r * .15f) });
+            }
+        }
+
+        private void DrawTextRun(Graphics g, string text, Font font, Color color,
+            float x, float cy, SizeF extent, StringFormat format)
+        {
+            float left = (float)Math.Round(x);
+            float top = (float)Math.Round(cy - extent.Height / 2f);
+            if (!lightTaskbar)
+            {
+                using (var shadow = new SolidBrush(Color.FromArgb(88, 0, 0, 0)))
+                    g.DrawString(text, font, shadow, left, top + 1, format);
+            }
+            using (var brush = new SolidBrush(color))
+                g.DrawString(text, font, brush, left, top, format);
+        }
+
+        private void DrawReadout(Graphics g, float colX, float colW, float top, float rowH, float s,
+            bool compact, string label, int percent, bool charging, bool battery, StringFormat format)
+        {
+            bool ring = appearance == Appearance.Ring;
+            Font labelFont = compact ? labelFontC : labelFontN;
+            Font digitFont = compact ? valueFontC : valueFontN;
+            Font unitFont = compact ? unitFontC : unitFontN;
+            float mid = (float)Math.Round(top + rowH / 2f);
+            float size = (float)Math.Round((ring ? (compact ? 9f : 10.5f) : (compact ? 7f : 8f)) * s);
+            float labelX = colX + (ring ? 15.5f : 6.5f) * s;
+            float left = ring ? colX + 1.5f * s : colX + 2.5f * s - size / 2f;
+            DrawIndicator(g, Accent(percent, battery, charging), percent, charging, left, mid, size, s);
+
+            string digits = percent < 0 ? "–" : percent.ToString();
+            SizeF labelSize = g.MeasureString(label, labelFont, PointF.Empty, format);
+            SizeF digitSize = g.MeasureString(digits, digitFont, PointF.Empty, format);
+            SizeF unitSize = g.MeasureString("%", unitFont, PointF.Empty, format);
+            float unitX = colX + colW - 1.5f * s - unitSize.Width;
+            float digitX = unitX - 0.6f * s - digitSize.Width;
+            Color secondary = lightTaskbar ? Color.FromArgb(60, 71, 85) : Color.FromArgb(220, 228, 236);
+            Color primary = lightTaskbar ? Color.FromArgb(20, 29, 42) : Color.White;
+            // 低 DPI 和替代字体下也给 100% 留出空间。
+            float room = digitX - s - labelX;
+            if (room < labelSize.Width && room > 0)
+            {
+                using (var small = new Font(labelFont.FontFamily, labelFont.Size * room / labelSize.Width, labelFont.Style, GraphicsUnit.Pixel))
+                    DrawTextRun(g, label, small, secondary, labelX, mid, g.MeasureString(label, small, PointF.Empty, format), format);
+            }
+            else DrawTextRun(g, label, labelFont, secondary, labelX, mid, labelSize, format);
+            DrawTextRun(g, digits, digitFont, primary, digitX, mid - 0.8f * s, digitSize, format);
+            if (percent >= 0) DrawTextRun(g, "%", unitFont, secondary, unitX, mid + 0.45f * s, unitSize, format);
         }
 
         private void DrawMeterRow(Graphics g, float colX, float colW, float top, float rowH, float pad, float s,
             bool compact, string label, int percent, bool charging, bool isBattery)
         {
+            using (var format = StringFormat.GenericTypographic)
+            {
+                format.FormatFlags |= StringFormatFlags.NoWrap;
+                if (appearance == Appearance.Classic)
+                    DrawClassic(g, colX, colW, top, rowH, pad, s, compact, label, percent, charging, isBattery, format);
+                else
+                    DrawReadout(g, colX, colW, top, rowH, s, compact, label, percent, charging, isBattery, format);
+            }
+        }
+
+        private void DrawClassic(Graphics g, float colX, float colW, float top, float rowH, float pad, float s,
+            bool compact, string label, int percent, bool charging, bool isBattery, StringFormat format)
+        {
             int value = percent < 0 ? 0 : percent;
             bool hasValue = percent >= 0;
-
-            var format = (StringFormat)StringFormat.GenericTypographic.Clone();
-            format.FormatFlags |= StringFormatFlags.NoWrap;
-            format.Alignment = StringAlignment.Near;
 
             Font labelFont = compact ? labelFontC : labelFontN;
             Font valueFont = compact ? valueFontC : valueFontN;
@@ -903,7 +1140,12 @@ namespace TaskbarSysMon
 
         private void DrawNetworkRow(Graphics g, float colX, float colW, float top, float rowH, float pad, float s, bool compact)
         {
-            var format = (StringFormat)StringFormat.GenericTypographic.Clone();
+            using (var format = StringFormat.GenericTypographic)
+                DrawNetworkSpeeds(g, colX, colW, top, rowH, pad, s, compact, format);
+        }
+
+        private void DrawNetworkSpeeds(Graphics g, float colX, float colW, float top, float rowH, float pad, float s, bool compact, StringFormat format)
+        {
             format.FormatFlags |= StringFormatFlags.NoWrap;
             format.Alignment = StringAlignment.Near;
 
@@ -933,6 +1175,15 @@ namespace TaskbarSysMon
         private void DrawNetPair(Graphics g, float colX, float colW, float top, float rowH, float pad, float s, bool compact,
             string downText, string upText, Font font, SizeF dSize, SizeF uSize, StringFormat format)
         {
+            if (appearance != Appearance.Classic)
+            {
+                float cy = top + rowH / 2;
+                Color down = lightTaskbar ? Color.FromArgb(0, 113, 150) : Color.FromArgb(116, 218, 251);
+                Color up = lightTaskbar ? Color.FromArgb(85, 61, 155) : Color.FromArgb(207, 189, 255);
+                DrawTextRun(g, downText, font, down, colX + pad, cy, dSize, format);
+                DrawTextRun(g, upText, font, up, colX + colW - pad - uSize.Width, cy, uSize, format);
+                return;
+            }
             float barHeight = (compact ? 1.5f : 1.8f) * s;
             float textGap = (compact ? 1.2f : 2.5f) * s;
             float textArea = rowH - barHeight - textGap;
@@ -1003,16 +1254,124 @@ namespace TaskbarSysMon
             }
         }
 
+        private static bool OverTaskbar(Point pointer)
+        {
+            IntPtr main = Native.FindWindow("Shell_TrayWnd", null);
+            Native.RECT bounds;
+            if (main == IntPtr.Zero || !Native.GetWindowRect(main, out bounds) ||
+                bounds.Right - bounds.Left <= bounds.Bottom - bounds.Top) return false;
+            if (Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom).Contains(pointer)) return true;
+            // 副屏任务栏同样可以作为释放目标，统一停靠到主屏通知区域。
+            IntPtr other = IntPtr.Zero;
+            while ((other = Native.FindWindowEx(IntPtr.Zero, other, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
+            {
+                if (Native.GetWindowRect(other, out bounds) &&
+                    Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom).Contains(pointer)) return true;
+            }
+            return false;
+        }
+
+        private void BeginDrag(Point pointer)
+        {
+            if (dragTimer.Enabled || lastRect.IsEmpty) return;
+            dragStart = dragPoint = pointer;
+            grabX = Math.Max(0f, Math.Min(1f, (pointer.X - lastRect.X) / (float)lastRect.Width));
+            grabY = Math.Max(0f, Math.Min(1f, (pointer.Y - lastRect.Y) / (float)lastRect.Height));
+            Capture = true;
+            dragTimer.Start();
+        }
+
+        private void DragTo(Point pointer)
+        {
+            if (!dragTimer.Enabled || pointer == dragPoint) return;
+            if (!dragging)
+            {
+                // 忽略按下和双击时手指的轻微抖动。
+                Size threshold = SystemInformation.DragSize;
+                if (Math.Abs(pointer.X - dragStart.X) < Math.Max(4, threshold.Width / 2) &&
+                    Math.Abs(pointer.Y - dragStart.Y) < Math.Max(4, threshold.Height / 2)) return;
+                dragging = true;
+            }
+            dragPoint = pointer;
+            UpdatePlacement();
+        }
+
+        private void FinishDrag(Point pointer, bool cancel)
+        {
+            if (!dragTimer.Enabled) return;
+            if (!cancel) DragTo(pointer);
+            dragTimer.Stop();
+            if (Capture) Capture = false;
+            if (!dragging) return;
+            dragging = false;
+            if (cancel)
+            {
+                UpdatePlacement();
+                return;
+            }
+            // 只看释放点，不因悬浮窗边缘碰到任务栏就误吸附。
+            bool dock = OverTaskbar(pointer);
+            if (!dock) floatingPosition = lastRect.Location;
+            SetFloating(!dock);
+        }
+
+        private static bool LeftButtonDown()
+        {
+            return (Native.GetAsyncKeyState(SystemInformation.MouseButtonsSwapped ? 2 : 1) & 0x8000) != 0;
+        }
+
+        private void OnDragTimer(object sender, EventArgs e)
+        {
+            // WS_EX_NOACTIVATE 窗口可能收不到窗口外的鼠标消息。仅在左键按住期间补查。
+            Point pointer = Cursor.Position;
+            if (LeftButtonDown()) DragTo(pointer);
+            else FinishDrag(pointer, false);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left) BeginDrag(PointToScreen(e.Location));
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (dragTimer.Enabled) DragTo(PointToScreen(e.Location));
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (dragTimer.Enabled && !Capture)
+                FinishDrag(Cursor.Position, LeftButtonDown());
+        }
+
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Right) ShowMenu();
+            if (e.Button == MouseButtons.Left) FinishDrag(PointToScreen(e.Location), false);
+            if (e.Button == MouseButtons.Right && !dragTimer.Enabled) ShowMenu();
         }
 
-        protected override void OnDoubleClick(EventArgs e)
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
         {
-            base.OnDoubleClick(e);
-            StartTaskManager();
+            base.OnMouseDoubleClick(e);
+            if (e.Button == MouseButtons.Left && !dragging) StartTaskManager();
+        }
+
+        private string PositionAction
+        {
+            get { return floating ? "返回任务栏" : "悬浮置顶"; }
+        }
+
+        private void SetFloating(bool enabledState)
+        {
+            keepMenuOpen = false;
+            floating = enabledState;
+            if (positionItem != null) positionItem.Text = PositionAction;
+            if (IsHandleCreated) UpdatePlacement();
+            SaveSettings();
         }
 
         /// <summary>
@@ -1020,13 +1379,18 @@ namespace TaskbarSysMon
         /// 菜单关闭时 WinForms 仍在收尾，同步 Dispose 会让后续代码访问已释放的
         /// ContextMenuStrip，弹出「无法访问已释放的对象」异常对话框）。
         /// </summary>
-        private void ShowMenu()
+        private void EnsureMenu()
         {
             if (menu == null)
             {
                 menu = new ContextMenuStrip();
                 menu.Font = new Font("Microsoft YaHei UI", 9f);
                 menu.ShowImageMargin = true;
+
+                positionItem = new ToolStripMenuItem(PositionAction);
+                positionItem.Click += delegate { SetFloating(!floating); };
+                menu.Items.Add(positionItem);
+                menu.Items.Add(new ToolStripSeparator());
 
                 var header = new ToolStripMenuItem("显示项目");
                 header.Enabled = false;
@@ -1041,6 +1405,18 @@ namespace TaskbarSysMon
 
                 menu.Items.Add(new ToolStripSeparator());
 
+                var styles = new ToolStripMenuItem("显示样式");
+                string[] labels = { "圆环", "极简", "经典" };
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    Appearance choice = (Appearance)i;
+                    var option = new ToolStripMenuItem(labels[i]);
+                    option.Checked = appearance == choice;
+                    option.Click += delegate { SetAppearance(choice); };
+                    styles.DropDownItems.Add(option);
+                    styleItems.Add(option);
+                }
+                menu.Items.Add(styles);
                 autoStartItem = new ToolStripMenuItem("开机自启动");
 
                 var taskMgrItem = new ToolStripMenuItem("打开任务管理器");
@@ -1063,6 +1439,7 @@ namespace TaskbarSysMon
                 {
                     ToolStripItem clicked = ev.ClickedItem;
                     if (clicked == null) return;
+                    keepMenuOpen = false;
                     foreach (KeyValuePair<MetricKind, ToolStripMenuItem> kv in metricMenuItems)
                     {
                         if (ReferenceEquals(kv.Value, clicked))
@@ -1104,7 +1481,11 @@ namespace TaskbarSysMon
                     catch { }
                 };
             }
+        }
 
+        private void ShowMenu()
+        {
+            EnsureMenu();
             autoStartItem.Checked = IsAutoStartEnabled();
             foreach (KeyValuePair<MetricKind, ToolStripMenuItem> kv in metricMenuItems)
             {
@@ -1116,6 +1497,18 @@ namespace TaskbarSysMon
             menuAnchor = Cursor.Position;
             try { menu.Show(menuAnchor); }
             catch { }
+        }
+
+        private void SetAppearance(Appearance choice)
+        {
+            keepMenuOpen = false;
+            if (choice == appearance) return;
+            appearance = choice;
+            for (int i = 0; i < styleItems.Count; i++)
+                styleItems[i].Checked = (int)choice == i;
+            CreateFonts();
+            SaveSettings();
+            if (IsHandleCreated) UpdatePlacement();
         }
 
         private void ToggleAutoStart()
@@ -1197,6 +1590,8 @@ namespace TaskbarSysMon
         private void LoadSettings()
         {
             var loaded = new List<MetricKind>();
+            floating = false;
+            floatingPosition = null;
             try
             {
                 string path = SettingsPath;
@@ -1210,6 +1605,26 @@ namespace TaskbarSysMon
                         if (eq <= 0) continue;
                         string k = line.Substring(0, eq).Trim().ToLowerInvariant();
                         string v = line.Substring(eq + 1).Trim();
+                        if (k == "mode")
+                        {
+                            floating = v.Equals("floating", StringComparison.OrdinalIgnoreCase);
+                            continue;
+                        }
+                        if (k == "float_position")
+                        {
+                            string[] xy = v.Split(',');
+                            int x, y;
+                            if (xy.Length == 2 && int.TryParse(xy[0], out x) && int.TryParse(xy[1], out y))
+                                floatingPosition = new Point(x, y);
+                            continue;
+                        }
+                        if (k == "style")
+                        {
+                            if (v.Equals("minimal", StringComparison.OrdinalIgnoreCase)) appearance = Appearance.Minimal;
+                            else if (v.Equals("classic", StringComparison.OrdinalIgnoreCase)) appearance = Appearance.Classic;
+                            else appearance = Appearance.Ring;
+                            continue;
+                        }
                         if (k != "items") continue;
                         foreach (string token in v.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
                         {
@@ -1242,7 +1657,11 @@ namespace TaskbarSysMon
                 var tokens = new List<string>();
                 foreach (MetricKind kind in enabled) tokens.Add(MetricTokens[(int)kind]);
                 string text = "# TaskbarSysMon 显示项目：cpu, mem, disk, net, battery\r\n" +
-                              "items=" + string.Join(",", tokens.ToArray()) + "\r\n";
+                              "items=" + string.Join(",", tokens.ToArray()) + "\r\n" +
+                              "style=" + appearance.ToString().ToLowerInvariant() + "\r\n" +
+                              "mode=" + (floating ? "floating" : "taskbar") + "\r\n";
+                if (floatingPosition.HasValue)
+                    text += "float_position=" + floatingPosition.Value.X + "," + floatingPosition.Value.Y + "\r\n";
                 System.IO.File.WriteAllText(SettingsPath, text, new UTF8Encoding(true));
             }
             catch (Exception ex) { Log.Write("save settings failed: " + ex.Message); }
@@ -1295,6 +1714,8 @@ namespace TaskbarSysMon
             {
                 timer.Stop();
                 timer.Dispose();
+                dragTimer.Stop();
+                dragTimer.Dispose();
                 DisposeFonts();
                 if (menu != null) menu.Dispose();
             }

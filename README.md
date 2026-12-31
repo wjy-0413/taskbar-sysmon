@@ -1,113 +1,99 @@
 # TaskbarSysMon
 
-贴在 Windows 任务栏通知区域左侧的 **CPU / 内存 / 磁盘 / 网速 / 电池 实时读数**，只有一个小小的浮层：不挤占任务栏宽度、不遮挡系统图标；显示哪几项自己勾。
+Windows 任务栏上的系统监控小工具。默认显示 CPU 和内存，按住读数拖到桌面就能悬浮置顶，拖回任务栏即可归位。还可以按需显示系统盘占用、上下行网速和电量。
 
-![任务栏效果](screenshots/taskbar.png)
+**[下载最新版 TaskbarSysMon.exe](https://github.com/wjy-0413/taskbar-sysmon/releases/latest/download/TaskbarSysMon.exe)** · [查看版本记录](https://github.com/wjy-0413/taskbar-sysmon/releases)
 
-![放大细节](screenshots/zoom.png)
+![圆环、极简和经典三种样式的对比](screenshots/styles.png)
 
-## 特性
+## 开始使用
 
-- **五项指标，按需勾选**：CPU、内存、磁盘（系统盘占用）、网速（↓ 下载 / ↑ 上传）、电池（电量 + 充电闪电）。右键菜单「显示项目」里勾选 / 取消，立刻生效并记住选择。
-- **宽度自适应**：1–3 项单列（3 项时自动换成紧凑行高 13px）；4–5 项自动排两列。单列 56 逻辑像素、两列 116 逻辑像素（175% 缩放下 98 / 203 物理像素）。
-- **无窗口、无托盘图标**：不占任务栏按钮，不留托盘残留。
-- **不抢焦点**：点击读数不会把当前窗口切走。
-- **自动跟随**：任务栏位置 / 高度 / DPI 变化、通知区域图标增减、任务栏竖排、自动隐藏时都会重新计算。
-- **自动退让**：全屏应用盖住任务栏、开始菜单打开时隐藏，恢复后自动出现。
-- **语义配色**：CPU / 内存 / 磁盘 < 70% 绿、70–89% 琥珀、≥ 90% 红；电池方向相反——充电中绿色 + ⚡，< 50% 琥珀，< 20% 红；浅色任务栏主题自动切深色文字。
-- **开机自启**：右键菜单一键勾选，写入 `HKCU\...\Run`。
+将 `TaskbarSysMon.exe` 放在可写的文件夹里，双击运行。读数会出现在主屏任务栏通知区域左侧，不占用任务栏按钮或托盘图标。同一时间只能运行一个实例。
 
-## 使用
+从旧版升级时，先右键读数选择「退出」，再替换原目录里的程序并重新打开。保留 `settings.ini` 即可沿用已选的监控项目。
 
-从源码编译（无需安装 SDK，用系统自带的 .NET Framework 4.x）：
+### 在任务栏和桌面之间切换
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
-```
+![桌面悬浮窗示例](screenshots/floating.png)
 
-生成 `TaskbarSysMon.exe`，双击即运行。也可以直接下载 Release 里的 exe。
-
-| 操作 | 行为 |
+| 想做什么 | 操作 |
 | --- | --- |
-| 右键读数 | 菜单：显示项目（5 项勾选）/ 开机自启动 / 打开任务管理器 / 退出 |
-| 双击读数 | 打开任务管理器 |
-| 「显示项目」里点一项 | 勾选 / 取消，菜单保持展开，可连续勾多项；点空白处或按 Esc 关闭 |
+| 悬浮在普通窗口上方 | 按住读数上的鼠标左键，拖出任务栏后松开。也可右键选择「悬浮置顶」 |
+| 移动悬浮窗 | 按住悬浮窗拖到目标位置。只要松手时鼠标指针仍在桌面上，窗口就不会吸附到任务栏 |
+| 放回任务栏 | 把鼠标指针拖进任务栏再松手，或右键选择「返回任务栏」。读数会回到主屏通知区域左侧 |
+| 切换外观 | 右键打开「显示样式」，选择圆环、极简或经典 |
+| 选择指标 | 在右键菜单中连续勾选或取消项目，至少保留一项。点击空白处或按 Esc 关闭菜单 |
+| 打开任务管理器 | 双击读数，或使用右键菜单 |
+| 随 Windows 启动 | 在右键菜单勾选「开机自启动」。移动程序后，重新勾选以更新路径 |
 
-![右键菜单](screenshots/menu.png)
+悬浮窗有半透明圆角背景。程序会记住上次的显示模式和悬浮位置。断开外接显示器或改变分辨率后，程序会将悬浮窗限制在可见工作区内。
 
-### 自定义显示项
+任务栏模式适用于横向任务栏。任务栏竖排或通知区域被全屏应用遮挡时，读数会隐藏。悬浮模式独立于任务栏，适合在其他窗口上方持续查看读数。
 
-- 右键 → 勾选想看的指标，例如只勾「CPU、内存、电池」，就只显示这三项；至少要保留一项。
-- 选择存在 exe 同目录的 `settings.ini`（没有这个文件时默认显示 CPU + 内存）：
+## 外观与布局
+
+| 样式 | 读数 | 175% 缩放时的任务栏单列宽度 |
+| --- | --- | ---: |
+| 圆环（默认） | 小圆环显示占比，数字保持高对比度 | 116 px |
+| 极简 | 用短色线提示负载等级 | 98 px |
+| 经典 | 彩色百分比和横向进度条 | 98 px |
+
+浅色和深色主题会自动切换配色。CPU、内存和磁盘占用低于 70% 时，圆环和极简样式使用蓝色，经典样式使用绿色。达到 70% 时转为琥珀色，达到 90% 时转红。电量低于 50% 时显示琥珀色，低于 20% 时转红，充电时显示绿色闪电。
+
+勾选 1 至 3 项时显示单列，3 项时缩小行距。勾选 4 至 5 项时自动分成两列。显示顺序固定为 CPU、内存、磁盘、网速、电池。
+
+## 配置
+
+可直接用右键菜单调整。若要手动编辑，请先退出程序，再修改程序同目录的 `settings.ini`。默认配置如下。
 
 ```ini
-# TaskbarSysMon 显示项目：cpu, mem, disk, net, battery
 items=cpu,mem
+style=ring
+mode=taskbar
 ```
 
-也可以直接改这个文件（重启程序生效）。显示顺序固定为 CPU → 内存 → 磁盘 → 网速 → 电池。
+| 键名 | 可选值 |
+| --- | --- |
+| `items` | 从 `cpu,mem,disk,net,battery` 中任选，使用英文逗号分隔 |
+| `style` | `ring` 圆环、`minimal` 极简、`classic` 经典 |
+| `mode` | `taskbar` 停靠、`floating` 悬浮置顶 |
+| `float_position` | 可选。悬浮窗左上角的屏幕坐标，如 `1200,160`。程序会自动记录，也支持负坐标 |
 
-五项全开时（两列）：
-
-![五项全开](screenshots/all.png)
+旧版配置只有 `items` 时，程序默认使用任务栏模式和圆环样式。开机自启动单独保存在当前用户的注册表项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TaskbarSysMon`。
 
 ## 指标口径
 
-| 指标 | 数据来源 | 说明 |
+每秒刷新一次。磁盘、网速和电池仅在勾选时采样。
+
+| 指标 | 数据来源 | 含义 |
 | --- | --- | --- |
-| CPU | `GetSystemTimes` | 两次采样的 (kernel+user−idle)/(kernel+user) 差值，整机 CPU 占用率 |
-| 内存 | `GlobalMemoryStatusEx` → `dwMemoryLoad` | 物理内存占用率 |
-| 磁盘 | `GetDiskFreeSpaceEx` | 系统盘（Windows 所在盘）已用百分比 = 1 − 可用 / 总量 |
-| 网速 | 各「已连接、非回环 / 非隧道」网卡的 IPv4 `BytesReceived / BytesSent` 差分 | 每秒刷新，0.4 / 0.6 轻度平滑；↓ 绿（下载）、↑ 蓝（上传）；K / M / G（1024 进制） |
-| 电池 | `GetSystemPowerStatus` | 电量百分比；充电中显示 ⚡ 并转绿；无电池设备显示 `--` |
+| CPU | `GetSystemTimes` | 根据相邻两次采样的内核、用户和空闲时间差计算整机占用率 |
+| 内存 | `GlobalMemoryStatusEx` | 物理内存占用率 |
+| 磁盘 | `GetDiskFreeSpaceEx` | Windows 所在分区的空间占用率，按当前用户可用空间计算 |
+| 网速 | `GetIPv4Statistics` | 汇总已连接的非回环、非隧道网卡的收发字节增量。↓ 为下载，↑ 为上传。K、M、G 按 1024 进制换算，按上次 40%、本次 60% 平滑 |
+| 电池 | `GetSystemPowerStatus` | 剩余电量和充电状态。无法获取读数时显示短横线 |
 
-网速只统计 IPv4 流量，走 IPv6 的流量不计入。
+## 从源码构建
 
-## 可调参数
+在 Windows 上使用 .NET Framework 4.x 自带的 C# 编译器，无需另装 SDK。在项目根目录运行以下命令。
 
-都在 `src/TaskbarSysMon.cs` 里：
-
-| 参数 | 默认 | 说明 |
-| --- | --- | --- |
-| `ColumnWidth` / `ColumnGap` | 56 / 4 | 单列逻辑宽度 / 两列之间的间隔 |
-| `NormalRowHeight` / `CompactRowHeight` | 18 / 13 | 两行以内的行高 / 三行时的紧凑行高 |
-| `CreateFonts()` 字号 | 常规 8.1 / 10.6，紧凑 7.3 / 9.2 | 标签 / 数值字号（逻辑像素） |
-| `LevelColor()` 阈值 | 90 / 70 | CPU / 内存 / 磁盘的红色 / 琥珀色分界 |
-| `BatteryColor()` 阈值 | 20 / 50 | 电池的红色 / 琥珀色分界 |
-| `timer.Interval` | 1000 | 刷新间隔（毫秒） |
-| 贴靠间距 | 6 | 与通知区域左边界之间的距离（逻辑像素） |
-
-## 实现要点
-
-- **分层窗口 + `UpdateLayeredWindow`**：每帧在内存位图里画好整块，一次提交给窗口，带抗锯齿和逐像素 Alpha，不闪。
-- **全窗口保留 Alpha=1 的底色**：分层窗口中 Alpha=0 的区域不接收鼠标消息，所以视觉上"透明"的地方必须保留 1/255 的不透明度，否则右键点不到。
-- **`WS_EX_NOACTIVATE` + `ShowWithoutActivation`**：点击不夺焦点。
-- **自身置顶**：`WS_EX_TOPMOST` + 每次定位 `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)`，否则会被任务栏窗口压在下面；右键菜单展开期间不抢 z-order。
-- **贴靠算法**：找 `Shell_TrayWnd` → `TrayNotifyWnd`，取其左边界，贴在它左边 6 逻辑像素处，垂直居中；任务栏竖排 / 被全屏遮挡时隐藏。
-- **按需采样**：CPU、内存始终采样；磁盘、电池、网速只在对应指标被勾选时才读。
-- **只在内容变化时重绘**：把各指标读数 + 选中项 + 主题打成一个 key，key 或矩形变化才重新合成位图，空闲时几乎不占 CPU。
-- **菜单保持展开**：.NET 4.8 实测事件顺序是 `ItemClicked → Closing → Closed → Click → MouseUp`，所以在 `ItemClicked` 里直接切换、在 `Closing` 里 `e.Cancel = true`；菜单实例全程复用，不在 `Closed` 里同步 `Dispose`（否则会抛「无法访问已释放的对象」）。
-- **配置读写**：`settings.ini` 与 exe 同目录，`items=` 一行写 `cpu,mem,disk,net,battery` 的子集；勾选后立即写盘。
-- **异常兜底**：`SetUnhandledExceptionMode(CatchException)` + `ThreadException` / `UnhandledException` 写 `startup.log`，桌面常驻组件不会因为一次点击崩掉。
-
-## 目录
-
-```
-├── src/TaskbarSysMon.cs     单文件实现（WinForms + GDI+）
-├── build.ps1                csc 编译脚本（无需 SDK）
-├── tools/cap.cs             调试工具：DPI 感知的屏幕截图
-├── tools/click.cs           调试工具：DPI 感知的鼠标点击
-└── screenshots/             README 用图
+```powershell
+.\build.ps1
 ```
 
-`tools/` 里的两个小工具用于在 175% 缩放下精确验证位置与点击，非程序运行所需。
+构建结果为根目录下的 `TaskbarSysMon.exe`。若已从该目录启动程序，请先退出再编译。
 
-## 兼容性
+### 实现要点
 
-- 在 **Windows 10 22H2（19045）/ 2560×1600 @175%** 实测通过。
-- Windows 11 的任务栏结构不同，理论上 `TrayNotifyWnd` 仍是同一路径，但未实测；如果贴靠位置不对，改 `UpdatePlacement()` 即可。
-- 需要 .NET Framework 4.x（Win10 1803+ 系统自带）。
+- [主程序](src/TaskbarSysMon.cs) 使用 WinForms 和 GDI+ 绘制分层窗口。通过 `UpdateLayeredWindow` 合成图像，单纯移动时复用已有位图。
+- 任务栏模式通过 `Shell_TrayWnd` 和 `TrayNotifyWnd` 定位，在通知区域左侧留出 6 个逻辑像素。透明区域保留极低的不透明度，方便在文字间隙点击和拖动。
+- 悬浮窗使用 `WS_EX_TOPMOST` 和 `WS_EX_NOACTIVATE`，移动时不抢焦点。拖动期间按目标显示器的 DPI 计算尺寸，松手时按指针位置决定是否停靠。
+- [构建脚本](build.ps1) 调用系统的 `csc.exe`。[调试工具](tools/) 用于检查高 DPI 下的窗口位置和点击，不参与主程序构建。启动信息和异常写入程序同目录的 `startup.log`。
 
-## License
+### 兼容性
 
-MIT
+在 Windows 10 的 2560 × 1600 屏幕、175% 缩放下验证了任务栏定位，并用模拟鼠标事件测试了拖动和归位。Windows 11 任务栏、实体多屏之间的拖动和独占全屏应用尚未实测。
+
+## 许可
+
+[MIT](LICENSE)
